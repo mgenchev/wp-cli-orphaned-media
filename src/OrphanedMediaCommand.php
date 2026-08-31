@@ -1,17 +1,17 @@
 <?php
 
-namespace OrphanedImages;
+namespace OrphanedMedia;
 
 if ( ! defined( 'WP_CLI' ) || ! WP_CLI ) {
 	return;
 }
 
-class Orphaned_Images_Command {
+class Orphaned_Media_Command {
 
-	private const VERSION = '0.1.0';
+	private const VERSION = '0.2.0';
 	private const DEFAULT_OLDER_THAN = '30d';
 	private const BACKUP_DIRNAME = 'uploads-backup';
-	private const MANIFEST_FILENAME = '.orphaned-images-manifest.json';
+	private const MANIFEST_FILENAME = '.orphaned-media-manifest.json';
 	private const SCAN_BATCH_SIZE = 1000;
 
 	private const LEVELS = [
@@ -20,19 +20,6 @@ class Orphaned_Images_Command {
 		'high',
 	];
 
-	private const FILESYSTEM_EXTENSIONS = [
-		'jpg',
-		'jpeg',
-		'png',
-		'gif',
-		'webp',
-		'avif',
-		'bmp',
-		'tif',
-		'tiff',
-		'heic',
-		'heif',
-	];
 
 	private $upload_dir;
 	private $basedir;
@@ -42,6 +29,7 @@ class Orphaned_Images_Command {
 	private $attachment_roots = [];
 	private $shared_attachment_ids = [];
 	private $references = [];
+	private $referenced_path_keys = [];
 
 	public function __invoke( $args, $assoc_args ) {
 		$action = $args[0] ?? null;
@@ -72,7 +60,7 @@ class Orphaned_Images_Command {
 			$attachment_id = isset( $args[1] ) ? (int) $args[1] : 0;
 
 			if ( ! $attachment_id ) {
-				\WP_CLI::error( 'Please provide an attachment ID. Example: wp orphaned-images references 123' );
+				\WP_CLI::error( 'Please provide an attachment ID. Example: wp orphaned-media references 123' );
 			}
 
 			$this->show_references( $attachment_id );
@@ -83,7 +71,7 @@ class Orphaned_Images_Command {
 	}
 
 	private function version() {
-		\WP_CLI::log( 'WP-CLI Orphaned Images ' . self::VERSION );
+		\WP_CLI::log( 'WP-CLI Orphaned Media ' . self::VERSION );
 	}
 
 	private function bootstrap_paths() {
@@ -104,7 +92,7 @@ class Orphaned_Images_Command {
 	}
 
 	private function status() {
-		\WP_CLI::log( 'WP-CLI Orphaned Images ' . self::VERSION );
+		\WP_CLI::log( 'WP-CLI Orphaned Media ' . self::VERSION );
 		\WP_CLI::log( '' );
 
 		$rows = [
@@ -112,6 +100,7 @@ class Orphaned_Images_Command {
 			[ 'Uploads', $this->basedir ],
 			[ 'Backup', $this->backup_dir ],
 			[ 'Filesystem scope', 'uploads/YYYY/MM only' ],
+			[ 'Upload types', 'WordPress allowed MIME types' ],
 			[ 'Default level', 'low' ],
 			[ 'Default age', self::DEFAULT_OLDER_THAN ],
 			[ 'Levels', 'low, medium, high' ],
@@ -158,6 +147,7 @@ class Orphaned_Images_Command {
 		\WP_CLI::log( 'Revalidating references...' );
 		$used = $this->build_reference_graph( false );
 		$this->remove_newly_used_attachments( $result, $used );
+		$this->remove_newly_referenced_filesystem_items( $result );
 		$this->recalculate_levels( $result );
 
 		$selected = $this->get_clean_candidates( $result, $level );
@@ -173,21 +163,14 @@ class Orphaned_Images_Command {
 		$this->save_manifest( $manifest );
 
 		\WP_CLI::log( '' );
-		\WP_CLI::log( 'Cleaning' );
-		\WP_CLI::log( str_repeat( '─', 40 ) );
-		\WP_CLI::log( '  Level        ' . ucfirst( $level ) );
-		\WP_CLI::log( '  Attachments  ' . $selected['attachments'] );
-		\WP_CLI::log( '  Files        ' . $selected['files'] );
-		\WP_CLI::log( '  Size         ' . $this->format_bytes( $selected['size'] ) );
-		\WP_CLI::log( '  Backup       ' . $this->backup_dir );
-		\WP_CLI::log( str_repeat( '─', 40 ) );
-		\WP_CLI::log( '' );
 
 		$progress = \WP_CLI\Utils\make_progress_bar( 'Cleaning items', $selected['items_count'] );
 		$moved_files = 0;
+		$already_backed_up = 0;
 		$moved_size = 0;
 		$removed_attachments = 0;
 		$failed = 0;
+		$failures = [];
 
 		foreach ( $result['low']['items'] as $item ) {
 			$manifest_item_index = $this->append_pending_manifest_item(
@@ -201,11 +184,16 @@ class Orphaned_Images_Command {
 
 			if ( $cleanup['success'] ) {
 				$moved_files += $cleanup['files'];
+				$already_backed_up += $cleanup['already_backed_up'];
 				$moved_size += $cleanup['size'];
 				$removed_attachments++;
 				$this->complete_manifest_item( $manifest, $run_index, $manifest_item_index, $cleanup );
 			} else {
 				$failed++;
+				$failures[] = [
+					'item' => '#' . $item['id'] . ' ' . ( $item['relative_path'] ?? '' ),
+					'error' => $cleanup['error'],
+				];
 				$this->fail_manifest_item( $manifest, $run_index, $manifest_item_index, $cleanup['error'] );
 			}
 
@@ -226,10 +214,15 @@ class Orphaned_Images_Command {
 
 				if ( $cleanup['success'] ) {
 					$moved_files += $cleanup['files'];
+					$already_backed_up += $cleanup['already_backed_up'];
 					$moved_size += $cleanup['size'];
 					$this->complete_manifest_item( $manifest, $run_index, $manifest_item_index, $cleanup );
 				} else {
 					$failed++;
+					$failures[] = [
+						'item' => $item['relative_path'],
+						'error' => $cleanup['error'],
+					];
 					$this->fail_manifest_item( $manifest, $run_index, $manifest_item_index, $cleanup['error'] );
 				}
 
@@ -251,10 +244,15 @@ class Orphaned_Images_Command {
 
 				if ( $cleanup['success'] ) {
 					$moved_files += $cleanup['files'];
+					$already_backed_up += $cleanup['already_backed_up'];
 					$moved_size += $cleanup['size'];
 					$this->complete_manifest_item( $manifest, $run_index, $manifest_item_index, $cleanup );
 				} else {
 					$failed++;
+					$failures[] = [
+						'item' => $item['relative_path'],
+						'error' => $cleanup['error'],
+					];
 					$this->fail_manifest_item( $manifest, $run_index, $manifest_item_index, $cleanup['error'] );
 				}
 
@@ -264,14 +262,21 @@ class Orphaned_Images_Command {
 		}
 
 		$progress->finish();
-		$this->finish_manifest_run( $manifest, $run_index, $moved_files, $moved_size, $removed_attachments, $failed );
+		$this->finish_manifest_run( $manifest, $run_index, $moved_files, $already_backed_up, $moved_size, $removed_attachments, $failed );
 		$this->save_manifest( $manifest );
+
+		if ( $failures ) {
+			\WP_CLI::log( '' );
+			\WP_CLI::log( 'Failures' );
+			\WP_CLI\Utils\format_items( 'table', $failures, [ 'item', 'error' ] );
+		}
 
 		\WP_CLI::log( '' );
 		\WP_CLI::log( 'Summary' );
 		\WP_CLI::log( str_repeat( '─', 40 ) );
 		\WP_CLI::log( '  Attachments removed  ' . $removed_attachments );
 		\WP_CLI::log( '  Files moved          ' . $moved_files );
+		\WP_CLI::log( '  Already backed up    ' . $already_backed_up );
 		\WP_CLI::log( '  Space quarantined    ' . $this->format_bytes( $moved_size ) );
 		\WP_CLI::log( '  Failed               ' . $failed );
 		\WP_CLI::log( '  Backup               ' . $this->backup_dir );
@@ -289,7 +294,7 @@ class Orphaned_Images_Command {
 		$this->build_attachment_inventory();
 
 		if ( ! isset( $this->attachment_inventory[ $attachment_id ] ) ) {
-			\WP_CLI::error( 'Image attachment not found or outside the managed YYYY/MM uploads scope.' );
+			\WP_CLI::error( 'Attachment not found or outside the managed YYYY/MM uploads scope.' );
 		}
 
 		$this->build_reference_graph( true );
@@ -353,7 +358,7 @@ class Orphaned_Images_Command {
 
 		$protected_ids = array_map(
 			'intval',
-			(array) apply_filters( 'orphaned_images_protected_attachment_ids', [] )
+			(array) apply_filters( 'orphaned_media_protected_attachment_ids', [] )
 		);
 		$protected_ids = array_fill_keys( $protected_ids, true );
 
@@ -481,12 +486,12 @@ class Orphaned_Images_Command {
 		$this->attachment_roots = [];
 		$this->shared_attachment_ids = [];
 		$this->references = [];
+		$this->referenced_path_keys = [];
 
 		$attachment_ids = $wpdb->get_col(
 			"SELECT ID
 			FROM {$wpdb->posts}
 			WHERE post_type = 'attachment'
-				AND post_mime_type LIKE 'image/%'
 				AND post_status <> 'trash'
 			ORDER BY ID ASC"
 		);
@@ -556,6 +561,7 @@ class Orphaned_Images_Command {
 			$this->attachment_inventory[ $attachment_id ] = [
 				'id' => $attachment_id,
 				'post_parent' => (int) $post->post_parent,
+				'mime_type' => (string) $post->post_mime_type,
 				'main_relative' => $main_relative,
 				'family' => $family,
 				'existing_files' => $existing_files,
@@ -639,6 +645,7 @@ class Orphaned_Images_Command {
 
 		$used = [];
 		$this->references = [];
+		$this->referenced_path_keys = [];
 
 		if ( empty( $this->attachment_inventory ) ) {
 			$this->build_attachment_inventory( $show_progress );
@@ -735,7 +742,7 @@ class Orphaned_Images_Command {
 			$this->tick_progress( $progress );
 		}
 
-		$extra_ids = (array) apply_filters( 'orphaned_images_used_attachment_ids', array_keys( $used ) );
+		$extra_ids = (array) apply_filters( 'orphaned_media_used_attachment_ids', array_keys( $used ) );
 
 		foreach ( $extra_ids as $attachment_id ) {
 			$attachment_id = (int) $attachment_id;
@@ -908,6 +915,8 @@ class Orphaned_Images_Command {
 		$text = str_replace( '\\/', '/', $text );
 		$text = rawurldecode( $text );
 
+		$this->scan_core_block_references( $text, $used, $source, $location );
+
 		$patterns = [
 			'/\bwp-image-(\d+)\b/i',
 			'/\battachment[_-](\d+)\b/i',
@@ -932,18 +941,62 @@ class Orphaned_Images_Command {
 			}
 		}
 
-		$extension_pattern = implode( '|', array_map( 'preg_quote', self::FILESYSTEM_EXTENSIONS ) );
-		$path_pattern = '/(?<!\d)(\d{4}\/(?:0[1-9]|1[0-2])\/[^\s"\'<>?#\)\]]+?\.(?:' . $extension_pattern . '))/i';
+		$path_pattern = '/(?<!\d)(\d{4}\/(?:0[1-9]|1[0-2])\/[^\s"\'<>?#\)\]]+?\.[a-z0-9]{1,16})/i';
 
 		if ( ! preg_match_all( $path_pattern, $text, $matches ) ) {
 			return;
 		}
 
 		foreach ( $matches[1] as $relative_path ) {
+			$relative_path = $this->normalize_relative_path( $relative_path );
 			$key = $this->path_key( $relative_path );
+			$this->referenced_path_keys[ $key ] = true;
 
 			if ( isset( $this->path_to_attachment[ $key ] ) ) {
 				$this->mark_used( $used, $this->path_to_attachment[ $key ], $source, $location );
+			}
+		}
+	}
+
+	private function scan_core_block_references( $text, &$used, $source, $location ) {
+		if ( false === strpos( $text, '<!-- wp:' ) || ! function_exists( 'parse_blocks' ) ) {
+			return;
+		}
+
+		$blocks = parse_blocks( $text );
+		$this->walk_core_media_blocks( $blocks, $used, $source, $location );
+	}
+
+	private function walk_core_media_blocks( $blocks, &$used, $source, $location ) {
+		$media_blocks = [
+			'core/image' => [ 'id' ],
+			'core/file' => [ 'id' ],
+			'core/audio' => [ 'id' ],
+			'core/video' => [ 'id' ],
+			'core/cover' => [ 'id' ],
+			'core/media-text' => [ 'mediaId' ],
+			'core/playlist-track' => [ 'id' ],
+		];
+
+		foreach ( $blocks as $block ) {
+			$block_name = $block['blockName'] ?? '';
+			$attrs = isset( $block['attrs'] ) && is_array( $block['attrs'] ) ? $block['attrs'] : [];
+
+			if ( isset( $media_blocks[ $block_name ] ) ) {
+				foreach ( $media_blocks[ $block_name ] as $attribute ) {
+					if ( ! empty( $attrs[ $attribute ] ) && is_numeric( $attrs[ $attribute ] ) ) {
+						$this->mark_used(
+							$used,
+							(int) $attrs[ $attribute ],
+							'block:' . $block_name,
+							$location
+						);
+					}
+				}
+			}
+
+			if ( ! empty( $block['innerBlocks'] ) && is_array( $block['innerBlocks'] ) ) {
+				$this->walk_core_media_blocks( $block['innerBlocks'], $used, $source, $location );
 			}
 		}
 	}
@@ -1149,7 +1202,7 @@ class Orphaned_Images_Command {
 		foreach ( $files as $relative_path ) {
 			$key = $this->path_key( $relative_path );
 
-			if ( isset( $this->path_to_attachment[ $key ] ) || isset( $protected_paths[ $key ] ) ) {
+			if ( isset( $this->path_to_attachment[ $key ] ) || isset( $protected_paths[ $key ] ) || isset( $this->referenced_path_keys[ $key ] ) ) {
 				$this->tick_progress( $progress );
 				continue;
 			}
@@ -1172,10 +1225,10 @@ class Orphaned_Images_Command {
 			];
 
 			if ( $parent_attachment_id ) {
-				$item['reason'] = 'untracked_generated_size';
+				$item['reason'] = 'untracked_generated_derivative';
 				$medium[] = $item;
 			} else {
-				$item['reason'] = 'unregistered_filesystem_image';
+				$item['reason'] = 'unregistered_filesystem_upload';
 				$high[] = $item;
 			}
 
@@ -1243,9 +1296,9 @@ class Orphaned_Images_Command {
 						continue;
 					}
 
-					$extension = strtolower( pathinfo( $filename, PATHINFO_EXTENSION ) );
+					$filetype = wp_check_filetype( $filename );
 
-					if ( ! in_array( $extension, self::FILESYSTEM_EXTENSIONS, true ) ) {
+					if ( empty( $filetype['type'] ) ) {
 						continue;
 					}
 
@@ -1284,7 +1337,7 @@ class Orphaned_Images_Command {
 	}
 
 	private function get_protected_path_keys() {
-		$paths = (array) apply_filters( 'orphaned_images_protected_paths', [] );
+		$paths = (array) apply_filters( 'orphaned_media_protected_paths', [] );
 		$keys = [];
 
 		foreach ( $paths as $path ) {
@@ -1296,6 +1349,19 @@ class Orphaned_Images_Command {
 		}
 
 		return $keys;
+	}
+
+	private function remove_newly_referenced_filesystem_items( &$result ) {
+		foreach ( [ 'medium', 'high' ] as $level ) {
+			$result[ $level ]['added_items'] = array_values(
+				array_filter(
+					$result[ $level ]['added_items'],
+					function ( $item ) {
+						return ! isset( $this->referenced_path_keys[ $this->path_key( $item['relative_path'] ) ] );
+					}
+				)
+			);
+		}
 	}
 
 	private function remove_newly_used_attachments( &$result, $used ) {
@@ -1343,6 +1409,8 @@ class Orphaned_Images_Command {
 		}
 
 		$moved = [];
+		$moved_files = 0;
+		$already_backed_up = 0;
 		$moved_size = 0;
 
 		foreach ( $item['family'] as $relative_path ) {
@@ -1360,6 +1428,8 @@ class Orphaned_Images_Command {
 			}
 
 			$moved[] = $move;
+			$moved_files += empty( $move['already_backed_up'] ) ? 1 : 0;
+			$already_backed_up += ! empty( $move['already_backed_up'] ) ? 1 : 0;
 			$moved_size += $move['size'];
 		}
 
@@ -1372,7 +1442,8 @@ class Orphaned_Images_Command {
 
 		return [
 			'success' => true,
-			'files' => count( $moved ),
+			'files' => $moved_files,
+			'already_backed_up' => $already_backed_up,
 			'size' => $moved_size,
 			'moved' => $moved,
 		];
@@ -1387,7 +1458,8 @@ class Orphaned_Images_Command {
 
 		return [
 			'success' => true,
-			'files' => 1,
+			'files' => empty( $move['already_backed_up'] ) ? 1 : 0,
+			'already_backed_up' => ! empty( $move['already_backed_up'] ) ? 1 : 0,
 			'size' => $move['size'],
 			'moved' => [ $move ],
 		];
@@ -1402,36 +1474,103 @@ class Orphaned_Images_Command {
 
 		$source = $this->absolute_upload_path( $relative_path );
 		$target = $this->absolute_backup_path( $relative_path );
+		$target_dir = dirname( $target );
 
 		if ( ! is_file( $source ) ) {
 			return $this->cleanup_error( 'Source file no longer exists: ' . $relative_path );
 		}
 
-		if ( file_exists( $target ) ) {
-			return $this->cleanup_error( 'Backup collision: ' . $relative_path );
+		if ( ! is_readable( $source ) ) {
+			return $this->cleanup_error( 'Source file is not readable: ' . $relative_path );
 		}
 
-		if ( ! wp_mkdir_p( dirname( $target ) ) ) {
-			return $this->cleanup_error( 'Could not create backup directory for: ' . $relative_path );
+		if ( file_exists( $target ) ) {
+			if ( ! is_file( $target ) ) {
+				return $this->cleanup_error( 'Backup collision is not a file: ' . $relative_path );
+			}
+
+			if ( ! $this->files_are_identical( $source, $target ) ) {
+				return $this->cleanup_error( 'Backup collision contains different content: ' . $relative_path );
+			}
+
+			$size = (int) filesize( $source );
+
+			if ( ! @unlink( $source ) ) {
+				$unlink_error = error_get_last();
+				$error = 'File is already backed up, but source could not be removed: ' . $relative_path;
+
+				if ( ! empty( $unlink_error['message'] ) ) {
+					$error .= ' (' . $unlink_error['message'] . ')';
+				}
+
+				return $this->cleanup_error( $error );
+			}
+
+			return [
+				'success' => true,
+				'relative_path' => $relative_path,
+				'source' => $source,
+				'target' => $target,
+				'size' => $size,
+				'already_backed_up' => true,
+			];
+		}
+
+		if ( ! is_dir( $target_dir ) && ! wp_mkdir_p( $target_dir ) ) {
+			return $this->cleanup_error( 'Could not create backup directory: ' . $target_dir );
+		}
+
+		if ( ! is_writable( $target_dir ) ) {
+			return $this->cleanup_error( 'Backup directory is not writable: ' . $target_dir );
 		}
 
 		$size = (int) filesize( $source );
 		$mtime = @filemtime( $source );
-		$moved = @rename( $source, $target );
 
-		if ( ! $moved ) {
-			if ( ! @copy( $source, $target ) ) {
-				return $this->cleanup_error( 'Could not move file to backup: ' . $relative_path );
+		clearstatcache( true, $source );
+		clearstatcache( true, $target );
+
+		if ( @rename( $source, $target ) ) {
+			return [
+				'success' => true,
+				'relative_path' => $relative_path,
+				'source' => $source,
+				'target' => $target,
+				'size' => $size,
+				'already_backed_up' => false,
+			];
+		}
+
+		$rename_error = error_get_last();
+
+		if ( ! @copy( $source, $target ) ) {
+			$copy_error = error_get_last();
+			$error = 'Could not move file to backup: ' . $relative_path;
+
+			if ( ! empty( $copy_error['message'] ) ) {
+				$error .= ' (' . $copy_error['message'] . ')';
+			} elseif ( ! empty( $rename_error['message'] ) ) {
+				$error .= ' (' . $rename_error['message'] . ')';
 			}
 
-			if ( false !== $mtime ) {
-				@touch( $target, $mtime );
+			return $this->cleanup_error( $error );
+		}
+
+		if ( false !== $mtime ) {
+			@touch( $target, $mtime );
+		}
+
+		if ( ! @unlink( $source ) ) {
+			$unlink_error = error_get_last();
+			@unlink( $target );
+
+			$error = 'Copied file but could not remove source: ' . $relative_path;
+
+			if ( ! empty( $unlink_error['message'] ) ) {
+				$error .= ' (' . $unlink_error['message'] . ')';
 			}
 
-			if ( ! @unlink( $source ) ) {
-				@unlink( $target );
-				return $this->cleanup_error( 'Could not remove source after copying: ' . $relative_path );
-			}
+			return $this->cleanup_error( $error );
 		}
 
 		return [
@@ -1440,7 +1579,22 @@ class Orphaned_Images_Command {
 			'source' => $source,
 			'target' => $target,
 			'size' => $size,
+			'already_backed_up' => false,
 		];
+	}
+
+	private function files_are_identical( $source, $target ) {
+		$source_size = @filesize( $source );
+		$target_size = @filesize( $target );
+
+		if ( false === $source_size || false === $target_size || $source_size !== $target_size ) {
+			return false;
+		}
+
+		$source_hash = @hash_file( 'sha256', $source );
+		$target_hash = @hash_file( 'sha256', $target );
+
+		return false !== $source_hash && false !== $target_hash && hash_equals( $source_hash, $target_hash );
 	}
 
 	private function rollback_moved_files( $moves ) {
@@ -1450,6 +1604,12 @@ class Orphaned_Images_Command {
 			}
 
 			wp_mkdir_p( dirname( $move['source'] ) );
+
+			if ( ! empty( $move['already_backed_up'] ) ) {
+				@copy( $move['target'], $move['source'] );
+				continue;
+			}
+
 			@rename( $move['target'], $move['source'] );
 		}
 	}
@@ -1459,6 +1619,7 @@ class Orphaned_Images_Command {
 			'success' => false,
 			'error' => $message,
 			'files' => 0,
+			'already_backed_up' => 0,
 			'size' => 0,
 		];
 	}
@@ -1525,6 +1686,7 @@ class Orphaned_Images_Command {
 				return [
 					'path' => $move['relative_path'],
 					'size' => $move['size'],
+					'already_backed_up' => ! empty( $move['already_backed_up'] ),
 				];
 			},
 			$cleanup['moved']
@@ -1536,11 +1698,12 @@ class Orphaned_Images_Command {
 		$manifest['runs'][ $run_index ]['items'][ $item_index ]['error'] = $error;
 	}
 
-	private function finish_manifest_run( &$manifest, $run_index, $files, $size, $attachments, $failed ) {
+	private function finish_manifest_run( &$manifest, $run_index, $files, $already_backed_up, $size, $attachments, $failed ) {
 		$manifest['runs'][ $run_index ]['completed_at'] = current_time( 'c' );
 		$manifest['runs'][ $run_index ]['summary'] = [
 			'attachments_removed' => $attachments,
 			'files_moved' => $files,
+			'already_backed_up' => $already_backed_up,
 			'size' => $size,
 			'failed' => $failed,
 		];
@@ -1699,10 +1862,10 @@ class Orphaned_Images_Command {
 }
 
 \WP_CLI::add_command(
-	'orphaned-images',
-	__NAMESPACE__ . '\\Orphaned_Images_Command',
+	'orphaned-media',
+	__NAMESPACE__ . '\\Orphaned_Media_Command',
 	[
-		'shortdesc' => 'Find and quarantine orphaned WordPress images.',
+		'shortdesc' => 'Find and quarantine orphaned WordPress media uploads.',
 		'synopsis' => [
 			[
 				'type' => 'positional',
@@ -1733,31 +1896,31 @@ class Orphaned_Images_Command {
 ## LEVELS
 
 Low
-    Unused registered image attachments and all files owned by their WordPress attachment metadata.
+    Unused registered attachments and all files owned by their WordPress attachment metadata.
 
 Medium
-    Low + untracked WordPress-style generated image sizes that can be linked to a known attachment.
+    Low + untracked WordPress-style generated media derivatives that can be linked to a known attachment.
 
 High
-    Medium + unregistered image files found directly inside uploads/YYYY/MM directories.
+    Medium + unregistered WordPress-upload file types found directly inside uploads/YYYY/MM directories.
 
 ## EXAMPLES
 
-    wp orphaned-images scan
+    wp orphaned-media scan
 
-    wp orphaned-images scan --older-than=90d
+    wp orphaned-media scan --older-than=90d
 
-    wp orphaned-images clean
+    wp orphaned-media clean
 
-    wp orphaned-images clean --level=medium
+    wp orphaned-media clean --level=medium
 
-    wp orphaned-images clean --level=high --older-than=1y
+    wp orphaned-media clean --level=high --older-than=1y
 
-    wp orphaned-images references 123
+    wp orphaned-media references 123
 
-    wp orphaned-images status
+    wp orphaned-media status
 
-    wp orphaned-images version
+    wp orphaned-media version
 EOT,
 	]
 );
