@@ -1,0 +1,23 @@
+{
+    "name": "mgenchev/wp-cli-orphaned-images",
+    "description": "Safely find and quarantine orphaned WordPress images with WP-CLI.",
+    "type": "wp-cli-package",
+    "license": "MIT",
+    "require": {
+        "php": ">=7.4"
+    },
+    "autoload": {
+        "files": [
+            "src/OrphanedImagesCommand.php"
+        ]
+    },
+    "keywords": [
+        "wordpress",
+        "wp-cli",
+        "media-library",
+        "orphaned-images",
+        "unused-images",
+        "uploads",
+        "cleanup"
+    ]
+}
