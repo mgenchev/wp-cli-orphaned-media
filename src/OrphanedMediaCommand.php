@@ -8,7 +8,7 @@ if ( ! defined( 'WP_CLI' ) || ! WP_CLI ) {
 
 class Orphaned_Media_Command {
 
-	private const VERSION = '0.2.0';
+	private const VERSION = '0.3.0';
 	private const DEFAULT_OLDER_THAN = '30d';
 	private const BACKUP_DIRNAME = 'uploads-backup';
 	private const MANIFEST_FILENAME = '.orphaned-media-manifest.json';
@@ -18,6 +18,13 @@ class Orphaned_Media_Command {
 		'low',
 		'medium',
 		'high',
+	];
+
+	private const EXPORT_FORMATS = [
+		'table',
+		'json',
+		'csv',
+		'markdown',
 	];
 
 
@@ -56,6 +63,11 @@ class Orphaned_Media_Command {
 			return;
 		}
 
+		if ( 'restore' === $action ) {
+			$this->restore( $assoc_args );
+			return;
+		}
+
 		if ( 'references' === $action ) {
 			$attachment_id = isset( $args[1] ) ? (int) $args[1] : 0;
 
@@ -67,7 +79,7 @@ class Orphaned_Media_Command {
 			return;
 		}
 
-		\WP_CLI::error( 'Use scan, clean, references, status or version.' );
+		\WP_CLI::error( 'Use scan, clean, restore, references, status or version.' );
 	}
 
 	private function version() {
@@ -104,6 +116,8 @@ class Orphaned_Media_Command {
 			[ 'Default level', 'low' ],
 			[ 'Default age', self::DEFAULT_OLDER_THAN ],
 			[ 'Levels', 'low, medium, high' ],
+			[ 'Scan exports', 'json, csv, markdown' ],
+			[ 'Restore', 'backup manifest' ],
 			[ 'ACF adapter', function_exists( 'acf_get_field' ) ? 'enabled' : 'not detected' ],
 			[ 'WooCommerce adapter', class_exists( 'WooCommerce' ) ? 'enabled' : 'generic/core coverage' ],
 		];
@@ -124,10 +138,31 @@ class Orphaned_Media_Command {
 			\WP_CLI::error( 'scan always reports all three cleanup levels. --level is only available for clean.' );
 		}
 
-		$older_than = $this->resolve_older_than( $assoc_args );
-		$result = $this->run_scan( $older_than, true );
+		$format = $this->resolve_scan_format( $assoc_args );
+		$output = isset( $assoc_args['output'] ) ? trim( (string) $assoc_args['output'] ) : '';
 
-		$this->render_scan_result( $result, $older_than );
+		if ( 'table' === $format && '' !== $output ) {
+			\WP_CLI::error( '--output requires --format=json, --format=csv or --format=markdown.' );
+		}
+
+		$older_than = $this->resolve_older_than( $assoc_args );
+		$show_progress = 'table' === $format || '' !== $output;
+		$result = $this->run_scan( $older_than, $show_progress );
+
+		if ( 'table' === $format ) {
+			$this->render_scan_result( $result, $older_than );
+			return;
+		}
+
+		$content = $this->render_scan_export( $result, $older_than, $format );
+
+		if ( '' !== $output ) {
+			$this->write_scan_export( $output, $content );
+			\WP_CLI::success( 'Scan report written to ' . $output );
+			return;
+		}
+
+		\WP_CLI::line( rtrim( $content ) );
 	}
 
 	private function clean( $assoc_args ) {
@@ -160,6 +195,7 @@ class Orphaned_Media_Command {
 		$this->ensure_backup_directory();
 		$manifest = $this->load_manifest();
 		$run_index = $this->start_manifest_run( $manifest, $level, $older_than );
+		$run_id = $manifest['runs'][ $run_index ]['id'];
 		$this->save_manifest( $manifest );
 
 		\WP_CLI::log( '' );
@@ -280,6 +316,7 @@ class Orphaned_Media_Command {
 		\WP_CLI::log( '  Space quarantined    ' . $this->format_bytes( $moved_size ) );
 		\WP_CLI::log( '  Failed               ' . $failed );
 		\WP_CLI::log( '  Backup               ' . $this->backup_dir );
+		\WP_CLI::log( '  Run                  ' . $run_id );
 		\WP_CLI::log( str_repeat( '─', 40 ) );
 
 		if ( $failed > 0 ) {
@@ -288,6 +325,350 @@ class Orphaned_Media_Command {
 		}
 
 		\WP_CLI::success( 'Cleanup completed.' );
+	}
+
+	private function restore( $assoc_args ) {
+		if ( ! is_dir( $this->backup_dir ) ) {
+			\WP_CLI::error( 'Backup directory does not exist: ' . $this->backup_dir );
+		}
+
+		$manifest = $this->load_manifest();
+		$attachment_id = isset( $assoc_args['id'] ) ? (int) $assoc_args['id'] : 0;
+		$path = isset( $assoc_args['path'] ) ? $this->normalize_relative_path( (string) $assoc_args['path'] ) : '';
+		$run_index = $this->resolve_restore_run_index(
+			$manifest,
+			$assoc_args['run'] ?? '',
+			$attachment_id,
+			$path
+		);
+		$run_id = $manifest['runs'][ $run_index ]['id'];
+		$item_indexes = [];
+
+		foreach ( $manifest['runs'][ $run_index ]['items'] as $item_index => $item ) {
+			if ( 'completed' !== ( $item['status'] ?? '' ) ) {
+				continue;
+			}
+
+			if ( 'completed' === ( $item['restore_status'] ?? '' ) ) {
+				continue;
+			}
+
+			if ( $attachment_id && (int) ( $item['attachment_id'] ?? 0 ) !== $attachment_id ) {
+				continue;
+			}
+
+			if ( '' !== $path && $this->path_key( $item['path'] ?? '' ) !== $this->path_key( $path ) ) {
+				continue;
+			}
+
+			$item_indexes[] = $item_index;
+		}
+
+		if ( empty( $item_indexes ) ) {
+			\WP_CLI::success( 'Nothing to restore from the selected cleanup run.' );
+			return;
+		}
+
+		$progress = \WP_CLI\Utils\make_progress_bar( 'Restoring items', count( $item_indexes ) );
+		$files_restored = 0;
+		$already_present = 0;
+		$attachments_restored = 0;
+		$failed = 0;
+		$failures = [];
+
+		foreach ( $item_indexes as $item_index ) {
+			$item = $manifest['runs'][ $run_index ]['items'][ $item_index ];
+			$result = $this->restore_manifest_item( $item );
+
+			if ( $result['success'] ) {
+				$files_restored += $result['files'];
+				$already_present += $result['already_present'];
+				$attachments_restored += $result['attachments'];
+				$manifest['runs'][ $run_index ]['items'][ $item_index ]['restore_status'] = 'completed';
+				$manifest['runs'][ $run_index ]['items'][ $item_index ]['restored_at'] = current_time( 'c' );
+				$manifest['runs'][ $run_index ]['items'][ $item_index ]['restore_files'] = $result['restored'];
+			} else {
+				$failed++;
+				$manifest['runs'][ $run_index ]['items'][ $item_index ]['restore_status'] = 'failed';
+				$manifest['runs'][ $run_index ]['items'][ $item_index ]['restore_error'] = $result['error'];
+				$failures[] = [
+					'item' => $item['path'] ?? '#' . ( $item['attachment_id'] ?? '?' ),
+					'error' => $result['error'],
+				];
+			}
+
+			$this->save_manifest( $manifest );
+			$progress->tick();
+		}
+
+		$progress->finish();
+		$manifest['runs'][ $run_index ]['restore_summary'] = [
+			'restored_at' => current_time( 'c' ),
+			'attachments_restored' => $attachments_restored,
+			'files_restored' => $files_restored,
+			'already_present' => $already_present,
+			'failed' => $failed,
+		];
+		$this->save_manifest( $manifest );
+
+		if ( $failures ) {
+			\WP_CLI::log( '' );
+			\WP_CLI::log( 'Failures' );
+			\WP_CLI\Utils\format_items( 'table', $failures, [ 'item', 'error' ] );
+		}
+
+		\WP_CLI::log( '' );
+		\WP_CLI::log( 'Summary' );
+		\WP_CLI::log( str_repeat( '─', 40 ) );
+		\WP_CLI::log( '  Attachments restored  ' . $attachments_restored );
+		\WP_CLI::log( '  Files restored        ' . $files_restored );
+		\WP_CLI::log( '  Already present       ' . $already_present );
+		\WP_CLI::log( '  Failed                ' . $failed );
+		\WP_CLI::log( '  Run                   ' . $run_id );
+		\WP_CLI::log( str_repeat( '─', 40 ) );
+
+		if ( $failed ) {
+			\WP_CLI::warning( 'Restore completed with failures.' );
+			\WP_CLI::halt( 1 );
+		}
+
+		\WP_CLI::success( 'Restore completed.' );
+	}
+
+	private function resolve_restore_run_index( $manifest, $requested_run, $attachment_id = 0, $path = '' ) {
+		if ( ! empty( $requested_run ) ) {
+			foreach ( $manifest['runs'] as $index => $run ) {
+				if ( (string) ( $run['id'] ?? '' ) === (string) $requested_run ) {
+					return $index;
+				}
+			}
+
+			\WP_CLI::error( 'Cleanup run not found: ' . $requested_run );
+		}
+
+		for ( $index = count( $manifest['runs'] ) - 1; $index >= 0; $index-- ) {
+			foreach ( $manifest['runs'][ $index ]['items'] ?? [] as $item ) {
+				if ( 'completed' !== ( $item['status'] ?? '' ) || 'completed' === ( $item['restore_status'] ?? '' ) ) {
+					continue;
+				}
+
+				if ( $attachment_id && (int) ( $item['attachment_id'] ?? 0 ) !== $attachment_id ) {
+					continue;
+				}
+
+				if ( '' !== $path && $this->path_key( $item['path'] ?? '' ) !== $this->path_key( $path ) ) {
+					continue;
+				}
+
+				return $index;
+			}
+		}
+
+		\WP_CLI::error( 'No restorable cleanup run found in the backup manifest.' );
+	}
+	private function restore_manifest_item( $item ) {
+		if ( 'attachment' === ( $item['type'] ?? '' ) ) {
+			return $this->restore_attachment_manifest_item( $item );
+		}
+
+		return $this->restore_file_manifest_item( $item );
+	}
+
+	private function restore_attachment_manifest_item( $item ) {
+		$attachment_id = (int) ( $item['attachment_id'] ?? 0 );
+
+		if ( ! $attachment_id || empty( $item['post'] ) || ! is_array( $item['post'] ) ) {
+			return $this->restore_error( 'Attachment snapshot is incomplete.' );
+		}
+
+		if ( get_post( $attachment_id ) ) {
+			return $this->restore_error( 'Attachment ID #' . $attachment_id . ' is already in use.' );
+		}
+
+		$files = $this->restore_item_files( $item );
+
+		if ( ! $files['success'] ) {
+			return $files;
+		}
+
+		$post = $item['post'];
+		$postarr = [
+			'import_id' => $attachment_id,
+			'post_author' => (int) ( $post['post_author'] ?? 0 ),
+			'post_date' => $post['post_date'] ?? '',
+			'post_date_gmt' => $post['post_date_gmt'] ?? '',
+			'post_content' => $post['post_content'] ?? '',
+			'post_content_filtered' => $post['post_content_filtered'] ?? '',
+			'post_title' => $post['post_title'] ?? '',
+			'post_excerpt' => $post['post_excerpt'] ?? '',
+			'post_status' => $post['post_status'] ?? 'inherit',
+			'post_type' => 'attachment',
+			'comment_status' => $post['comment_status'] ?? 'open',
+			'ping_status' => $post['ping_status'] ?? 'closed',
+			'post_password' => $post['post_password'] ?? '',
+			'post_name' => $post['post_name'] ?? '',
+			'to_ping' => $post['to_ping'] ?? '',
+			'pinged' => $post['pinged'] ?? '',
+			'post_parent' => (int) ( $post['post_parent'] ?? 0 ),
+			'menu_order' => (int) ( $post['menu_order'] ?? 0 ),
+			'post_mime_type' => $post['post_mime_type'] ?? '',
+			'guid' => $post['guid'] ?? '',
+		];
+		$inserted_id = wp_insert_post( $postarr, true );
+
+		if ( is_wp_error( $inserted_id ) || (int) $inserted_id !== $attachment_id ) {
+			if ( ! is_wp_error( $inserted_id ) && $inserted_id ) {
+				wp_delete_post( (int) $inserted_id, true );
+			}
+
+			$this->rollback_restored_files( $files['restored'] );
+			$error = is_wp_error( $inserted_id ) ? $inserted_id->get_error_message() : 'WordPress did not restore the original attachment ID.';
+			return $this->restore_error( $error );
+		}
+
+		foreach ( (array) ( $item['meta'] ?? [] ) as $meta_key => $values ) {
+			foreach ( (array) $values as $value ) {
+				add_post_meta( $attachment_id, $meta_key, $value );
+			}
+		}
+
+		if ( ! get_post_meta( $attachment_id, '_wp_attached_file', true ) && ! empty( $item['path'] ) ) {
+			update_post_meta( $attachment_id, '_wp_attached_file', $item['path'] );
+		}
+
+		clean_post_cache( $attachment_id );
+
+		return [
+			'success' => true,
+			'files' => $files['files'],
+			'already_present' => $files['already_present'],
+			'attachments' => 1,
+			'restored' => $files['restored'],
+		];
+	}
+
+	private function restore_file_manifest_item( $item ) {
+		$files = $this->restore_item_files( $item );
+
+		if ( ! $files['success'] ) {
+			return $files;
+		}
+
+		return [
+			'success' => true,
+			'files' => $files['files'],
+			'already_present' => $files['already_present'],
+			'attachments' => 0,
+			'restored' => $files['restored'],
+		];
+	}
+
+	private function restore_item_files( $item ) {
+		$moved = $item['moved'] ?? [];
+
+		if ( empty( $moved ) && ! empty( $item['path'] ) ) {
+			$moved = [ [ 'path' => $item['path'] ] ];
+		}
+
+		$restored = [];
+		$files = 0;
+		$already_present = 0;
+
+		foreach ( $moved as $move ) {
+			$restore = $this->restore_backup_file( $move['path'] ?? '' );
+
+			if ( ! $restore['success'] ) {
+				$this->rollback_restored_files( $restored );
+				return $this->restore_error( $restore['error'] );
+			}
+
+			$restored[] = $restore;
+			$files += empty( $restore['already_present'] ) ? 1 : 0;
+			$already_present += ! empty( $restore['already_present'] ) ? 1 : 0;
+		}
+
+		return [
+			'success' => true,
+			'files' => $files,
+			'already_present' => $already_present,
+			'attachments' => 0,
+			'restored' => $restored,
+		];
+	}
+
+	private function restore_backup_file( $relative_path ) {
+		$relative_path = $this->normalize_relative_path( $relative_path );
+
+		if ( ! $this->is_year_month_path( $relative_path ) ) {
+			return $this->restore_error( 'Refusing to restore a file outside YYYY/MM: ' . $relative_path );
+		}
+
+		$backup = $this->absolute_backup_path( $relative_path );
+		$target = $this->absolute_upload_path( $relative_path );
+
+		if ( ! is_file( $backup ) ) {
+			return $this->restore_error( 'Backup file is missing: ' . $relative_path );
+		}
+
+		if ( file_exists( $target ) ) {
+			if ( ! is_file( $target ) || ! $this->files_are_identical( $backup, $target ) ) {
+				return $this->restore_error( 'Restore collision contains different content: ' . $relative_path );
+			}
+
+			return [
+				'success' => true,
+				'relative_path' => $relative_path,
+				'target' => $target,
+				'already_present' => true,
+			];
+		}
+
+		if ( ! is_dir( dirname( $target ) ) && ! wp_mkdir_p( dirname( $target ) ) ) {
+			return $this->restore_error( 'Could not create uploads directory: ' . dirname( $target ) );
+		}
+
+		if ( ! @copy( $backup, $target ) ) {
+			$error = error_get_last();
+			$message = 'Could not restore backup file: ' . $relative_path;
+
+			if ( ! empty( $error['message'] ) ) {
+				$message .= ' (' . $error['message'] . ')';
+			}
+
+			return $this->restore_error( $message );
+		}
+
+		$mtime = @filemtime( $backup );
+
+		if ( false !== $mtime ) {
+			@touch( $target, $mtime );
+		}
+
+		return [
+			'success' => true,
+			'relative_path' => $relative_path,
+			'target' => $target,
+			'already_present' => false,
+		];
+	}
+
+	private function rollback_restored_files( $restored ) {
+		foreach ( array_reverse( $restored ) as $restore ) {
+			if ( empty( $restore['already_present'] ) && ! empty( $restore['target'] ) && is_file( $restore['target'] ) ) {
+				@unlink( $restore['target'] );
+			}
+		}
+	}
+
+	private function restore_error( $message ) {
+		return [
+			'success' => false,
+			'error' => $message,
+			'files' => 0,
+			'already_present' => 0,
+			'attachments' => 0,
+			'restored' => [],
+		];
 	}
 
 	private function show_references( $attachment_id ) {
@@ -488,92 +869,102 @@ class Orphaned_Media_Command {
 		$this->references = [];
 		$this->referenced_path_keys = [];
 
-		$attachment_ids = $wpdb->get_col(
-			"SELECT ID
+		$total = (int) $wpdb->get_var(
+			"SELECT COUNT(*)
 			FROM {$wpdb->posts}
 			WHERE post_type = 'attachment'
-				AND post_status <> 'trash'
-			ORDER BY ID ASC"
+				AND post_status <> 'trash'"
 		);
+		$progress = $show_progress
+			? \WP_CLI\Utils\make_progress_bar( 'Indexing attachments', $total )
+			: null;
+		$last_id = 0;
 
-		$progress = null;
-
-		if ( $show_progress ) {
-			$progress = \WP_CLI\Utils\make_progress_bar( 'Indexing attachments', count( $attachment_ids ) );
-		}
-
-		foreach ( $attachment_ids as $attachment_id ) {
-			$attachment_id = (int) $attachment_id;
-			$main_relative = $this->normalize_relative_path(
-				(string) get_post_meta( $attachment_id, '_wp_attached_file', true )
+		do {
+			$rows = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT ID, post_parent, post_mime_type, post_date, post_date_gmt
+					FROM {$wpdb->posts}
+					WHERE post_type = 'attachment'
+						AND post_status <> 'trash'
+						AND ID > %d
+					ORDER BY ID ASC
+					LIMIT %d",
+					$last_id,
+					self::SCAN_BATCH_SIZE
+				),
+				ARRAY_A
 			);
 
-			if ( ! $this->is_year_month_path( $main_relative ) ) {
-				if ( $progress ) {
-					$progress->tick();
-				}
-				continue;
+			if ( empty( $rows ) ) {
+				break;
 			}
 
-			$post = get_post( $attachment_id );
+			$attachment_ids = array_map( 'intval', array_column( $rows, 'ID' ) );
+			$meta = $this->load_attachment_meta_batch( $attachment_ids );
 
-			if ( ! $post ) {
-				if ( $progress ) {
-					$progress->tick();
-				}
-				continue;
-			}
+			foreach ( $rows as $row ) {
+				$attachment_id = (int) $row['ID'];
+				$last_id = max( $last_id, $attachment_id );
+				$attachment_meta = $meta[ $attachment_id ] ?? [];
+				$main_relative = $this->normalize_relative_path(
+					(string) ( $attachment_meta['_wp_attached_file'] ?? '' )
+				);
 
-			$metadata = wp_get_attachment_metadata( $attachment_id, true );
-			$metadata = is_array( $metadata ) ? $metadata : [];
-			$backup_sizes = get_post_meta( $attachment_id, '_wp_attachment_backup_sizes', true );
-			$backup_sizes = is_array( $backup_sizes ) ? $backup_sizes : [];
-			$family = $this->collect_attachment_family( $main_relative, $metadata, $backup_sizes );
-			$size = 0;
-			$existing_files = 0;
-
-			foreach ( $family as $relative_path ) {
-				$absolute_path = $this->absolute_upload_path( $relative_path );
-
-				if ( is_file( $absolute_path ) ) {
-					$existing_files++;
-					$size += (int) filesize( $absolute_path );
+				if ( ! $this->is_year_month_path( $main_relative ) ) {
+					$this->tick_progress( $progress );
+					continue;
 				}
 
-				$path_key = $this->path_key( $relative_path );
+				$metadata = $attachment_meta['_wp_attachment_metadata'] ?? [];
+				$metadata = is_array( $metadata ) ? $metadata : [];
+				$backup_sizes = $attachment_meta['_wp_attachment_backup_sizes'] ?? [];
+				$backup_sizes = is_array( $backup_sizes ) ? $backup_sizes : [];
+				$family = $this->collect_attachment_family( $main_relative, $metadata, $backup_sizes );
+				$size = 0;
+				$existing_files = 0;
 
-				if ( isset( $this->path_to_attachment[ $path_key ] ) && $this->path_to_attachment[ $path_key ] !== $attachment_id ) {
-					$this->shared_attachment_ids[ $this->path_to_attachment[ $path_key ] ] = true;
-					$this->shared_attachment_ids[ $attachment_id ] = true;
-				} else {
-					$this->path_to_attachment[ $path_key ] = $attachment_id;
+				foreach ( $family as $relative_path ) {
+					$absolute_path = $this->absolute_upload_path( $relative_path );
+
+					if ( is_file( $absolute_path ) ) {
+						$existing_files++;
+						$size += (int) filesize( $absolute_path );
+					}
+
+					$path_key = $this->path_key( $relative_path );
+
+					if ( isset( $this->path_to_attachment[ $path_key ] ) && $this->path_to_attachment[ $path_key ] !== $attachment_id ) {
+						$this->shared_attachment_ids[ $this->path_to_attachment[ $path_key ] ] = true;
+						$this->shared_attachment_ids[ $attachment_id ] = true;
+					} else {
+						$this->path_to_attachment[ $path_key ] = $attachment_id;
+					}
+
+					$this->register_attachment_root( $attachment_id, $relative_path );
 				}
 
-				$this->register_attachment_root( $attachment_id, $relative_path );
+				$created_at = strtotime( $row['post_date_gmt'] . ' UTC' );
+
+				if ( ! $created_at ) {
+					$created_at = strtotime( $row['post_date'] );
+				}
+
+				$this->attachment_inventory[ $attachment_id ] = [
+					'id' => $attachment_id,
+					'post_parent' => (int) $row['post_parent'],
+					'mime_type' => (string) $row['post_mime_type'],
+					'main_relative' => $main_relative,
+					'family' => $family,
+					'existing_files' => $existing_files,
+					'size' => $size,
+					'created_at' => (int) $created_at,
+					'main_exists' => is_file( $this->absolute_upload_path( $main_relative ) ),
+				];
+
+				$this->tick_progress( $progress );
 			}
-
-			$created_at = strtotime( $post->post_date_gmt . ' UTC' );
-
-			if ( ! $created_at ) {
-				$created_at = strtotime( $post->post_date );
-			}
-
-			$this->attachment_inventory[ $attachment_id ] = [
-				'id' => $attachment_id,
-				'post_parent' => (int) $post->post_parent,
-				'mime_type' => (string) $post->post_mime_type,
-				'main_relative' => $main_relative,
-				'family' => $family,
-				'existing_files' => $existing_files,
-				'size' => $size,
-				'created_at' => (int) $created_at,
-				'main_exists' => is_file( $this->absolute_upload_path( $main_relative ) ),
-			];
-
-			if ( $progress ) {
-				$progress->tick();
-			}
-		}
+		} while ( count( $rows ) === self::SCAN_BATCH_SIZE );
 
 		if ( $progress ) {
 			$progress->finish();
@@ -913,8 +1304,6 @@ class Orphaned_Media_Command {
 		}
 
 		$text = str_replace( '\\/', '/', $text );
-		$text = rawurldecode( $text );
-
 		$this->scan_core_block_references( $text, $used, $source, $location );
 
 		$patterns = [
@@ -937,18 +1326,11 @@ class Orphaned_Media_Command {
 					if ( is_numeric( trim( $attachment_id ) ) ) {
 						$this->mark_used( $used, (int) trim( $attachment_id ), $source, $location );
 					}
-				}
 			}
 		}
-
-		$path_pattern = '/(?<!\d)(\d{4}\/(?:0[1-9]|1[0-2])\/[^\s"\'<>?#\)\]]+?\.[a-z0-9]{1,16})/i';
-
-		if ( ! preg_match_all( $path_pattern, $text, $matches ) ) {
-			return;
 		}
 
-		foreach ( $matches[1] as $relative_path ) {
-			$relative_path = $this->normalize_relative_path( $relative_path );
+		foreach ( $this->extract_managed_paths_from_text( $text ) as $relative_path ) {
 			$key = $this->path_key( $relative_path );
 			$this->referenced_path_keys[ $key ] = true;
 
@@ -1186,6 +1568,262 @@ class Orphaned_Media_Command {
 				20,
 				true
 			);
+		}
+	}
+
+	private function load_attachment_meta_batch( $attachment_ids ) {
+		global $wpdb;
+
+		if ( empty( $attachment_ids ) ) {
+			return [];
+		}
+
+		$placeholders = implode( ', ', array_fill( 0, count( $attachment_ids ), '%d' ) );
+		$sql = $wpdb->prepare(
+			"SELECT post_id, meta_key, meta_value
+			FROM {$wpdb->postmeta}
+			WHERE post_id IN ({$placeholders})
+				AND meta_key IN ('_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_backup_sizes')",
+			...$attachment_ids
+		);
+		$rows = $wpdb->get_results( $sql, ARRAY_A );
+		$meta = [];
+
+		foreach ( $rows as $row ) {
+			$post_id = (int) $row['post_id'];
+			$meta[ $post_id ][ $row['meta_key'] ] = maybe_unserialize( $row['meta_value'] );
+		}
+
+		return $meta;
+	}
+
+	private function extract_managed_paths_from_text( $text ) {
+		$normalized_text = str_replace( '\\/', '/', (string) $text );
+		$variants = [
+			$normalized_text,
+			html_entity_decode( $normalized_text, ENT_QUOTES | ENT_HTML5, 'UTF-8' ),
+			rawurldecode( $normalized_text ),
+		];
+		$paths = [];
+		$pattern = '~(?<!\d)(\d{4}/(?:0[1-9]|1[0-2])/[^\s"\'<>?#\)\]\},]+)~i';
+
+		foreach ( array_unique( $variants ) as $variant ) {
+			if ( ! preg_match_all( $pattern, $variant, $matches ) ) {
+				continue;
+			}
+
+			foreach ( $matches[1] as $candidate ) {
+				$candidate = rawurldecode( $candidate );
+				$candidate = rtrim( $candidate, ".,;:!" );
+				$relative_path = $this->normalize_relative_path( $candidate );
+
+				if ( ! $this->is_year_month_path( $relative_path ) ) {
+					continue;
+				}
+
+				$filetype = wp_check_filetype( wp_basename( $relative_path ) );
+
+				if ( empty( $filetype['type'] ) ) {
+					continue;
+				}
+
+				$paths[ $this->path_key( $relative_path ) ] = $relative_path;
+			}
+		}
+
+		return array_values( $paths );
+	}
+
+	private function resolve_scan_format( $assoc_args ) {
+		$format = strtolower( trim( (string) ( $assoc_args['format'] ?? 'table' ) ) );
+
+		if ( ! in_array( $format, self::EXPORT_FORMATS, true ) ) {
+			\WP_CLI::error( 'Invalid --format. Use table, json, csv or markdown.' );
+		}
+
+		return $format;
+	}
+
+	private function build_scan_report( $result, $older_than ) {
+		$candidates = [];
+
+		foreach ( $result['low']['items'] as $item ) {
+			$candidates[] = [
+				'level' => 'low',
+				'attachment_id' => $item['id'],
+				'path' => $item['main_relative'],
+				'mime_type' => $item['mime_type'],
+				'files' => $item['existing_files'],
+				'size_bytes' => $item['size'],
+				'size' => $this->format_bytes( $item['size'] ),
+				'reason' => 'unused_attachment',
+			];
+		}
+
+		foreach ( [ 'medium', 'high' ] as $level ) {
+			foreach ( $result[ $level ]['added_items'] as $item ) {
+				$filetype = wp_check_filetype( wp_basename( $item['relative_path'] ) );
+				$candidates[] = [
+					'level' => $level,
+					'attachment_id' => $item['attachment_id'] ?: null,
+					'path' => $item['relative_path'],
+					'mime_type' => $filetype['type'] ?? '',
+					'files' => 1,
+					'size_bytes' => $item['size'],
+					'size' => $this->format_bytes( $item['size'] ),
+					'reason' => $item['reason'],
+				];
+			}
+		}
+
+		return [
+			'generated_at' => current_time( 'c' ),
+			'site_url' => home_url( '/' ),
+			'scope' => 'uploads/YYYY/MM',
+			'grace_period' => $older_than['label'],
+			'summary' => [
+				'low' => [
+					'attachments' => $result['low']['attachments'],
+					'files' => $result['low']['files'],
+					'size_bytes' => $result['low']['size'],
+					'size' => $this->format_bytes( $result['low']['size'] ),
+				],
+				'medium' => [
+					'attachments' => $result['medium']['attachments'],
+					'files' => $result['medium']['files'],
+					'size_bytes' => $result['medium']['size'],
+					'size' => $this->format_bytes( $result['medium']['size'] ),
+					'added_files' => $result['medium']['added_files'],
+					'added_size_bytes' => $result['medium']['added_size'],
+					'added_size' => $this->format_bytes( $result['medium']['added_size'] ),
+				],
+				'high' => [
+					'attachments' => $result['high']['attachments'],
+					'files' => $result['high']['files'],
+					'size_bytes' => $result['high']['size'],
+					'size' => $this->format_bytes( $result['high']['size'] ),
+					'added_files' => $result['high']['added_files'],
+					'added_size_bytes' => $result['high']['added_size'],
+					'added_size' => $this->format_bytes( $result['high']['added_size'] ),
+				],
+			],
+			'stats' => $result['stats'],
+			'candidates' => $candidates,
+		];
+	}
+
+	private function render_scan_export( $result, $older_than, $format ) {
+		$report = $this->build_scan_report( $result, $older_than );
+
+		if ( 'json' === $format ) {
+			$json = wp_json_encode( $report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES );
+
+			if ( false === $json ) {
+				\WP_CLI::error( 'Could not encode scan report as JSON.' );
+			}
+
+			return $json . PHP_EOL;
+		}
+
+		if ( 'csv' === $format ) {
+			return $this->render_scan_csv( $report );
+		}
+
+		return $this->render_scan_markdown( $report );
+	}
+
+	private function render_scan_csv( $report ) {
+		$stream = fopen( 'php://temp', 'r+' );
+		fputcsv( $stream, [ 'level', 'attachment_id', 'path', 'mime_type', 'files', 'size_bytes', 'size', 'reason' ], ',', '"', '\\' );
+
+		foreach ( $report['candidates'] as $candidate ) {
+			fputcsv(
+				$stream,
+				[
+					$candidate['level'],
+					$candidate['attachment_id'],
+					$candidate['path'],
+					$candidate['mime_type'],
+					$candidate['files'],
+					$candidate['size_bytes'],
+					$candidate['size'],
+					$candidate['reason'],
+				],
+				',',
+				'"',
+				'\\'
+			);
+		}
+
+		rewind( $stream );
+		$content = stream_get_contents( $stream );
+		fclose( $stream );
+
+		return $content;
+	}
+
+	private function render_scan_markdown( $report ) {
+		$lines = [
+			'# Orphaned Media Scan',
+			'',
+			'- Site: ' . $report['site_url'],
+			'- Generated: ' . $report['generated_at'],
+			'- Scope: `' . $report['scope'] . '`',
+			'- Grace period: `' . $report['grace_period'] . '`',
+			'',
+			'## Summary',
+			'',
+			'| Level | Attachments | Files | Size | Difference |',
+			'| --- | ---: | ---: | ---: | --- |',
+			'| Low | ' . $report['summary']['low']['attachments'] . ' | ' . $report['summary']['low']['files'] . ' | ' . $report['summary']['low']['size'] . ' | — |',
+			'| Medium | ' . $report['summary']['medium']['attachments'] . ' | ' . $report['summary']['medium']['files'] . ' | ' . $report['summary']['medium']['size'] . ' | Low + ' . $report['summary']['medium']['added_files'] . ' files / ' . $report['summary']['medium']['added_size'] . ' |',
+			'| High | ' . $report['summary']['high']['attachments'] . ' | ' . $report['summary']['high']['files'] . ' | ' . $report['summary']['high']['size'] . ' | Medium + ' . $report['summary']['high']['added_files'] . ' files / ' . $report['summary']['high']['added_size'] . ' |',
+			'',
+			'## Informational',
+			'',
+			'- Used attachments: ' . $report['stats']['used_attachments'],
+			'- Protected by age: ' . $report['stats']['protected_by_age'],
+			'- Broken attachments: ' . $report['stats']['broken_attachments'],
+			'- Filesystem files: ' . $report['stats']['filesystem_files'],
+			'- Files protected by age: ' . $report['stats']['filesystem_protected_by_age'],
+			'',
+			'## Candidates',
+			'',
+			'| Level | Attachment | Path | MIME type | Files | Size | Reason |',
+			'| --- | ---: | --- | --- | ---: | ---: | --- |',
+		];
+
+		if ( empty( $report['candidates'] ) ) {
+			$lines[] = '| — | — | No cleanup candidates | — | 0 | 0 B | — |';
+		} else {
+			foreach ( $report['candidates'] as $candidate ) {
+				$lines[] = '| ' . ucfirst( $candidate['level'] ) .
+					' | ' . ( $candidate['attachment_id'] ?: '—' ) .
+					' | `' . $this->escape_markdown_table( $candidate['path'] ) . '`' .
+					' | ' . $this->escape_markdown_table( $candidate['mime_type'] ?: '—' ) .
+					' | ' . $candidate['files'] .
+					' | ' . $candidate['size'] .
+					' | ' . $this->escape_markdown_table( $candidate['reason'] ) . ' |';
+			}
+		}
+
+		return implode( PHP_EOL, $lines ) . PHP_EOL;
+	}
+
+	private function escape_markdown_table( $value ) {
+		return str_replace( '|', '\\|', (string) $value );
+	}
+
+	private function write_scan_export( $output, $content ) {
+		$output = wp_normalize_path( $output );
+		$directory = dirname( $output );
+
+		if ( '.' !== $directory && ! is_dir( $directory ) && ! wp_mkdir_p( $directory ) ) {
+			\WP_CLI::error( 'Could not create report directory: ' . $directory );
+		}
+
+		if ( false === file_put_contents( $output, $content ) ) {
+			\WP_CLI::error( 'Could not write scan report: ' . $output );
 		}
 	}
 
@@ -1642,7 +2280,7 @@ class Orphaned_Media_Command {
 
 		if ( ! is_file( $file ) ) {
 			return [
-				'version' => 1,
+				'version' => 2,
 				'runs' => [],
 			];
 		}
@@ -1659,6 +2297,7 @@ class Orphaned_Media_Command {
 	private function start_manifest_run( &$manifest, $level, $older_than ) {
 		$manifest['runs'][] = [
 			'id' => gmdate( 'Ymd-His' ) . '-' . wp_generate_password( 6, false, false ),
+			'package_version' => self::VERSION,
 			'started_at' => current_time( 'c' ),
 			'completed_at' => null,
 			'level' => $level,
@@ -1870,7 +2509,7 @@ class Orphaned_Media_Command {
 			[
 				'type' => 'positional',
 				'name' => 'action',
-				'description' => 'scan, clean, references, status or version.',
+				'description' => 'scan, clean, restore, references, status or version.',
 				'optional' => true,
 			],
 			[
@@ -1889,6 +2528,36 @@ class Orphaned_Media_Command {
 				'type' => 'assoc',
 				'name' => 'older-than',
 				'description' => 'Protect newer attachments. Examples: 30d, 8w, 6m, 1y. Default: 30d.',
+				'optional' => true,
+			],
+			[
+				'type' => 'assoc',
+				'name' => 'format',
+				'description' => 'Scan output format: table, json, csv or markdown. Default: table.',
+				'optional' => true,
+			],
+			[
+				'type' => 'assoc',
+				'name' => 'output',
+				'description' => 'Write a json, csv or markdown scan report to a file.',
+				'optional' => true,
+			],
+			[
+				'type' => 'assoc',
+				'name' => 'run',
+				'description' => 'Cleanup run ID for restore. Defaults to the latest restorable run.',
+				'optional' => true,
+			],
+			[
+				'type' => 'assoc',
+				'name' => 'id',
+				'description' => 'Restore only items associated with an attachment ID.',
+				'optional' => true,
+			],
+			[
+				'type' => 'assoc',
+				'name' => 'path',
+				'description' => 'Restore only one YYYY/MM relative path.',
 				'optional' => true,
 			],
 		],
@@ -1910,11 +2579,19 @@ High
 
     wp orphaned-media scan --older-than=90d
 
+    wp orphaned-media scan --format=markdown --output=orphaned-media-report.md
+
     wp orphaned-media clean
 
     wp orphaned-media clean --level=medium
 
     wp orphaned-media clean --level=high --older-than=1y
+
+    wp orphaned-media restore
+
+    wp orphaned-media restore --run=20260831-120000-abc123
+
+    wp orphaned-media restore --id=123
 
     wp orphaned-media references 123
 
