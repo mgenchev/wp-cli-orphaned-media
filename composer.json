@@ -3,6 +3,11 @@
     "description": "Safely find and quarantine orphaned WordPress media uploads with WP-CLI.",
     "type": "wp-cli-package",
     "license": "MIT",
+    "homepage": "https://github.com/mgenchev/wp-cli-orphaned-media",
+    "support": {
+        "issues": "https://github.com/mgenchev/wp-cli-orphaned-media/issues",
+        "source": "https://github.com/mgenchev/wp-cli-orphaned-media"
+    },
     "require": {
         "php": ">=7.4"
     },

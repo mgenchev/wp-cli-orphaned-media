@@ -168,14 +168,30 @@ add_filter( 'orphaned_media_used_attachment_ids', function ( $ids ) {
 
 ## Installation
 
+From GitHub:
+
+```bash
+wp package install https://github.com/mgenchev/wp-cli-orphaned-media.git
+```
+
 From a local checkout:
 
 ```bash
 wp package install .
 ```
 
-From GitHub after publishing the repository:
+Update an existing installation:
 
 ```bash
-wp package install https://github.com/mgenchev/wp-cli-orphaned-media.git
+wp package update mgenchev/wp-cli-orphaned-media
 ```
+
+Uninstall:
+
+```bash
+wp package uninstall mgenchev/wp-cli-orphaned-media
+```
+
+## Repository
+
+GitHub: `https://github.com/mgenchev/wp-cli-orphaned-media`
