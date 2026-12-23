@@ -1320,14 +1320,19 @@ class Orphaned_Media_Command {
 			}
 		}
 
-		if ( preg_match_all( '/\[gallery[^\]]*\b(?:ids|include)=["\']([^"\']+)["\']/i', $text, $gallery_matches ) ) {
-			foreach ( $gallery_matches[1] as $gallery_ids ) {
-				foreach ( explode( ',', $gallery_ids ) as $attachment_id ) {
-					if ( is_numeric( trim( $attachment_id ) ) ) {
-						$this->mark_used( $used, (int) trim( $attachment_id ), $source, $location );
+		if ( false !== stripos( $text, '[gallery' ) && preg_match_all( '/' . get_shortcode_regex( [ 'gallery' ] ) . '/i', $text, $gallery_matches ) ) {
+			foreach ( $gallery_matches[3] as $attributes ) {
+				$atts = shortcode_parse_atts( $attributes );
+				foreach ( [ 'ids', 'include' ] as $key ) {
+					if ( ! isset( $atts[ $key ] ) ) {
+						continue;
 					}
+
+					foreach ( wp_parse_id_list( $atts[ $key ] ) as $attachment_id ) {
+						$this->mark_used( $used, $attachment_id, $source, $location );
+					}
+				}
 			}
-		}
 		}
 
 		foreach ( $this->extract_managed_paths_from_text( $text ) as $relative_path ) {
